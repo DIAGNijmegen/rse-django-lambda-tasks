@@ -23,7 +23,7 @@ inclusion: always
 |---|---|---|
 | `pytest` | `>= 9.0.2` | Test runner |
 | `hypothesis` | present | Property-based testing (`.hypothesis/` directory exists) |
-| `sentry-sdk` | `>=3,<4` | Testing the Sentry integration (`task_scope`, `handler_error_scope`). Not a runtime dependency |
+| `sentry-sdk` | `>=3` | Testing the Sentry integration (`task_scope`, `handler_error_scope`). Not a runtime dependency |
 
 ## Package Manager
 

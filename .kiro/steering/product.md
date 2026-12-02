@@ -326,7 +326,7 @@ The library does not call `sentry_sdk.init(...)` — the host application owns S
 
 Error attribution also relies on the `lambda_task` **tag**, so it is reliable even when the trace is not sampled.
 
-**If a host keeps `AwsLambdaIntegration` anyway:** the library still behaves correctly. `_start_task_root` uses `start_span`, which is automatically root-or-child on sentry-sdk 3.0, and traces the task as a **child span** of it rather than a second, competing transaction. A nested *transaction* per task would inherit (not independently re-roll) the invocation's sampling decision, doubling transaction volume and defeating `traces_sample_rate`; a child span is sent only if its parent is sampled. In that case the transaction name is the Lambda function name and the task name lives on the `lambda_task` tag.
+**If a host keeps `AwsLambdaIntegration` anyway:** the library still behaves correctly. `task_scope` uses `start_span`, which is automatically root-or-child on sentry-sdk 3.0, and traces the task as a **child span** of it rather than a second, competing transaction. A nested *transaction* per task would inherit (not independently re-roll) the invocation's sampling decision, doubling transaction volume and defeating `traces_sample_rate`; a child span is sent only if its parent is sampled. In that case the transaction name is the Lambda function name and the task name lives on the `lambda_task` tag.
 
 `task_scope` deliberately does **not** call `scope.set_transaction_name(task_name)`: when an invocation transaction is active it would rename the shared transaction (fighting across sibling records in a batch) and corrupt the root-segment naming. The `lambda_task` tag is the reliable attribution.
 

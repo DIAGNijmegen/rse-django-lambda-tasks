@@ -56,21 +56,6 @@ def _runtime_environment() -> str | None:
     )
 
 
-def _start_task_root(*, task_name: str) -> Any:
-    """Start and return the per-task span context manager.
-
-    On SDK 3.0 ``start_span`` is automatically a root when nothing is active
-    (e.g. AWS Batch) and a child of the active span otherwise (e.g. when
-    ``AwsLambdaIntegration`` has started an invocation span), so no manual
-    active-trace check is needed.
-
-    Starting a child span rather than a nested root keeps sampling intact: a
-    child is sent only if its parent is sampled, so one invocation yields one
-    trace with the task span nested inside it.
-    """
-    return sentry_sdk.start_span(name=task_name)
-
-
 def handler_error_scope(
     *, message_id: str | None = None
 ) -> "contextlib.AbstractContextManager[Any]":
@@ -142,7 +127,11 @@ def task_scope(*, task_name: str, message_id: str, n_retries: int) -> Iterator[N
         if runtime:
             scope.set_tag("lambda_task.runtime", runtime)
 
-        with _start_task_root(task_name=task_name) as span:
+        # On SDK 3.0 start_span is automatically a root when nothing is active
+        # (e.g. AWS Batch) and a child of the active span otherwise (e.g. under
+        # AwsLambdaIntegration). A child is sent only if its parent is sampled,
+        # so one invocation yields one trace and traces_sample_rate is respected.
+        with sentry_sdk.start_span(name=task_name) as span:
             span.set_attribute("lambda_task", task_name)
             span.set_attribute("lambda_task.message_id", message_id)
             span.set_attribute("lambda_task.n_retries", n_retries)
