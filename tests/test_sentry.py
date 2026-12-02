@@ -47,7 +47,6 @@ def _sentry_task_raises(*, msg: str) -> None:
 def _sentry_task_logs_error(*, msg: str) -> str:
     # Logs an error via task_logger without raising. With a host-configured
     # LoggingIntegration(event_level=ERROR) this surfaces as a Sentry event on
-    # both SDK 2.x and 3.0.
     try:
         raise ValueError(msg)
     except ValueError as error:
@@ -77,24 +76,15 @@ def _make_message(*, task_name: str, kwargs: dict) -> SQSLambdaTaskMessage:
 
 
 def _active_root(name: str):
-    """Start an outer root transaction/segment, as AwsLambdaIntegration would.
-
-    Uses ``start_transaction`` on SDK 2.x and ``start_span`` on 3.0 so the test
-    simulates an already-active invocation trace on both SDK versions.
-    """
-    if hasattr(sentry_sdk, "start_transaction"):
-        return sentry_sdk.start_transaction(name=name, op="function.aws")
-    else:
-        return sentry_sdk.start_span(name=name)
+    """Start an outer root span/segment, as AwsLambdaIntegration would."""
+    return sentry_sdk.start_span(name=name)
 
 
 class _CapturedTrace:
-    """A captured root span/transaction, normalised across SDK 2.x and 3.0.
+    """A captured span.
 
-    ``name`` is the task name (the transaction name on 2.x, the span name on
-    3.0). ``meta`` merges every place task metadata may live: scope/transaction
-    tags (2.x) and span attributes (3.0). ``is_root`` is True when this is a
-    root transaction/segment rather than a child span.
+    ``meta`` holds the span attributes. ``is_root`` is True when this is a
+    root segment rather than a child span.
     """
 
     def __init__(self, *, name: str, meta: dict, is_root: bool = True) -> None:
@@ -103,33 +93,10 @@ class _CapturedTrace:
         self.is_root = is_root
 
 
-def _normalise_2x_transaction(event: dict) -> list[_CapturedTrace]:
-    """Flatten a 2.x transaction envelope into its root plus child spans.
-
-    On 2.x child spans are bundled inside the transaction payload rather than
-    sent separately, so we expand them here to mirror the 3.0 shape.
-    """
-    trace = event.get("contexts", {}).get("trace", {})
-    root_meta = {**event.get("tags", {}), **(trace.get("data") or {})}
-    traces = [
-        _CapturedTrace(name=event.get("transaction", ""), meta=root_meta, is_root=True)
-    ]
-    for span in event.get("spans", []):
-        meta = {**(span.get("tags") or {}), **(span.get("data") or {})}
-        traces.append(
-            _CapturedTrace(
-                name=span.get("description") or span.get("op") or "",
-                meta=meta,
-                is_root=False,
-            )
-        )
-    return traces
-
-
-def _normalise_3x_spans(payload: dict) -> list[_CapturedTrace]:
+def _normalise_spans(payload: dict) -> list[_CapturedTrace]:
     traces: list[_CapturedTrace] = []
     for span in payload.get("items", []):
-        # 3.0 attributes are {key: {"value": ..., "type": ...}}.
+        # Attributes are {key: {"value": ..., "type": ...}}.
         meta = {k: v.get("value") for k, v in span.get("attributes", {}).items()}
         traces.append(
             _CapturedTrace(
@@ -144,8 +111,7 @@ def _normalise_3x_spans(payload: dict) -> list[_CapturedTrace]:
 class _CapturingTransport(Transport):
     """In-memory Sentry transport recording error and trace events.
 
-    Works on both SDK 2.x (transactions, ``get_transaction_event``) and 3.0
-    (stream-mode spans, envelope items of type ``span``).
+    Traces are stream-mode spans (envelope items of type ``span``).
 
     Access is guarded by a lock and reads return snapshots: ``sentry_sdk`` may
     deliver envelopes from a background thread (observed on some 3.x
@@ -165,12 +131,9 @@ class _CapturingTransport(Transport):
                 if error is not None:
                     with self._lock:
                         self._errors.append(error)
-            elif item.type == "transaction":  # SDK 2.x
+            elif item.type == "span":  # stream mode
                 with self._lock:
-                    self._traces.extend(_normalise_2x_transaction(item.payload.json))
-            elif item.type == "span":  # SDK 3.0 stream mode
-                with self._lock:
-                    self._traces.extend(_normalise_3x_spans(item.payload.json))
+                    self._traces.extend(_normalise_spans(item.payload.json))
 
     def snapshot_errors(self) -> list[dict]:
         with self._lock:
@@ -199,9 +162,9 @@ class _Captured:
     def trace_named(self, name: str) -> _CapturedTrace:
         """Return the single captured root trace whose name is *name*.
 
-        On SDK 3.0 the Django integration auto-instruments DB/signal spans, so
+        The Django integration auto-instruments DB/signal spans, so
         the transport sees many spans; select ours by name rather than by
-        position. Flushes first because 3.0 stream mode sends spans
+        position. Flushes first because stream mode sends spans
         asynchronously in batches.
         """
         sentry_sdk.flush()
@@ -259,10 +222,10 @@ def sentry_with_logging():
     """Like ``sentry`` but with ``LoggingIntegration(event_level=ERROR)``.
 
     Mirrors a host application that wants ``logger.error(...)`` calls promoted
-    to Sentry events. On SDK 2.x this was the default; on 3.0 the default is
+    to Sentry events. The default is
     ``event_level=None``, so the integration must be configured explicitly for
     error logs to surface. Testing with it enabled proves ``task_logger.error``
-    is reported on both SDK versions.
+    is reported.
     """
     import logging
 
@@ -318,7 +281,7 @@ class TestTaskScope:
         with task_scope(task_name="a.b.c", message_id="mid-1", n_retries=2):
             pass
 
-        # Metadata lands as transaction tags on 2.x and span attributes on 3.0;
+        # Metadata lands as span attributes;
         # the captured trace normalises both into `meta`.
         meta = sentry.trace_named("a.b.c").meta
         assert meta["lambda_task"] == "a.b.c"
@@ -442,7 +405,7 @@ class TestExecuteImmediatelySentry:
     ):
         # The task body is a plain `raise`. The library logs it at ERROR, which
         # the host's LoggingIntegration turns into a Sentry event — attributed
-        # to the task via the active task_scope tags. Consistent on 2.x and 3.0.
+        # to the task via the active task_scope tags.
         sentry = sentry_with_logging
         task_name = _task_name(_sentry_task_raises)
         message = _make_message(task_name=task_name, kwargs={"msg": "boom"})
@@ -473,7 +436,7 @@ class TestTaskFailureReporting:
     def test_terminal_failure_reports_exception_event(self, sentry_with_logging):
         # Plain-failure branch: the library logs the exception at ERROR; with the
         # host's LoggingIntegration that becomes a single Sentry event with the
-        # task's exception type — on 2.x and 3.0.
+        # task's exception type.
         sentry = sentry_with_logging
         task_name = _task_name(_sentry_task_raises)
         message = _make_message(task_name=task_name, kwargs={"msg": "kaboom"})
@@ -550,7 +513,7 @@ class TestTaskFailureReporting:
     ):
         # task_logger.error(...) inside a task surfaces as a Sentry event when
         # the host enables LoggingIntegration(event_level=ERROR) — the explicit
-        # config needed on 3.0 (and the default on 2.x).
+        # config needed on 3.0.
         task_name = _task_name(_sentry_task_logs_error)
         message = _make_message(task_name=task_name, kwargs={"msg": "logged failure"})
         message_id = str(uuid.uuid4())

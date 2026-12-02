@@ -31,7 +31,7 @@ dev = [
     "pytest-cov",
     "ty",
     "psycopg",
-    "sentry-sdk>=2,<3",
+    "sentry-sdk>=3,<4",
 ]
 
 [tool.ty.rules]

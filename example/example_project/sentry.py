@@ -39,9 +39,8 @@ def init_sentry() -> None:
             # LoggingIntegration(event_level=ERROR) is REQUIRED, not optional:
             # the library reports task and handler failures by logging them at
             # ERROR (not by calling capture_exception), so this integration is
-            # what turns those logs into Sentry events. On sentry-sdk 2.x
-            # event_level=ERROR was the default; on 3.0 the default is None, so
-            # it must be set explicitly.
+            # what turns those logs into Sentry events. On sentry-sdk 3.0 the
+            # default is None, so it must be set explicitly.
             LoggingIntegration(event_level=logging.ERROR),
         ],
         disabled_integrations=[
