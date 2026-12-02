@@ -7,6 +7,7 @@ when Sentry is not initialised.
 """
 
 import threading
+import time
 import uuid
 from unittest.mock import patch
 
@@ -24,6 +25,9 @@ from lambda_tasks.models import (
 )
 from lambda_tasks.sentry import handler_error_scope, task_scope
 from lambda_tasks.settings import LambdaTasksSettings
+
+# Upper bound on how long to wait for asynchronously delivered spans.
+_TRACE_WAIT_TIMEOUT = 5.0
 
 # ---------------------------------------------------------------------------
 # Tasks (module level for import_string resolution)
@@ -149,22 +153,32 @@ class _Captured:
     def errors(self) -> list[dict]:
         return self._transport.snapshot_errors()
 
-    @property
-    def traces(self) -> list[_CapturedTrace]:
-        sentry_sdk.flush()
-        return self._transport.snapshot_traces()
+    def _wait_for_traces(self, predicate) -> list[_CapturedTrace]:
+        """Flush and poll until *predicate(traces)* holds, then return traces.
 
-    def trace_named(self, name: str) -> _CapturedTrace:
-        """Return the single captured root trace whose name is *name*.
-
-        The Django integration auto-instruments DB/signal spans, so
-        the transport sees many spans; select ours by name rather than by
-        position. Flushes first because stream mode sends spans
-        asynchronously in batches.
+        Stream mode batches spans and may deliver them to the transport from a
+        background thread, so a single ``flush()`` followed by an immediate
+        read can race the delivery. Poll (bounded by a timeout) instead; on
+        timeout return what was captured so the caller's assertion reports it.
         """
-        sentry_sdk.flush()
-        traces = self._transport.snapshot_traces()
-        matches = [trace for trace in traces if trace.name == name]
+        deadline = time.monotonic() + _TRACE_WAIT_TIMEOUT
+        while True:
+            sentry_sdk.flush()
+            traces = self._transport.snapshot_traces()
+            if predicate(traces) or time.monotonic() >= deadline:
+                return traces
+            time.sleep(0.01)
+
+    def task_trace(self, name: str) -> _CapturedTrace:
+        """Return the single captured trace (root or child span) named *name*.
+
+        The Django integration auto-instruments DB/signal spans, so the
+        transport sees many spans; select ours by name rather than by position.
+        """
+        traces = self._wait_for_traces(
+            lambda traces: any(t.name == name for t in traces)
+        )
+        matches = [t for t in traces if t.name == name]
         assert len(matches) == 1, (
             f"expected exactly one trace named {name!r}, "
             f"got {[t.name for t in traces]}"
@@ -172,24 +186,14 @@ class _Captured:
         return matches[0]
 
     def root_names(self) -> list[str]:
-        """Names of all captured root transactions/segments (not child spans).
+        """Names of all captured root segments (not child spans).
 
         Used to assert that a task does not create its own root when it runs
-        inside an already-active trace (the Lambda case).
+        inside an already-active trace (the Lambda case). Call ``task_trace``
+        for the spans you expect first, so delivery has been awaited.
         """
         sentry_sdk.flush()
         return [t.name for t in self._transport.snapshot_traces() if t.is_root]
-
-    def task_trace(self, name: str) -> _CapturedTrace:
-        """Return the single captured trace (root or child span) named *name*."""
-        sentry_sdk.flush()
-        traces = self._transport.snapshot_traces()
-        matches = [t for t in traces if t.name == name]
-        assert len(matches) == 1, (
-            f"expected exactly one trace named {name!r}, "
-            f"got {[t.name for t in traces]}"
-        )
-        return matches[0]
 
 
 @pytest.fixture
@@ -259,7 +263,7 @@ class TestTaskScope:
         with task_scope(task_name="a.b.c", message_id="mid-1", n_retries=2):
             pass
 
-        assert sentry.trace_named("a.b.c").name == "a.b.c"
+        assert sentry.task_trace("a.b.c").name == "a.b.c"
 
     def test_error_event_attributed_to_task_name(self, sentry):
         with task_scope(task_name="a.b.c", message_id="mid-1", n_retries=2):
@@ -278,7 +282,7 @@ class TestTaskScope:
 
         # Metadata lands as span attributes;
         # the captured trace normalises both into `meta`.
-        meta = sentry.trace_named("a.b.c").meta
+        meta = sentry.task_trace("a.b.c").meta
         assert meta["lambda_task"] == "a.b.c"
         assert meta["lambda_task.message_id"] == "mid-1"
 
@@ -348,8 +352,8 @@ class TestTaskTraceNesting:
         # The task is a child span (not a root), and it did not create its own
         # root transaction — the only root is the invocation.
         assert sentry.task_trace("myapp.tasks.greet").is_root is False
+        assert sentry.task_trace("lambda-invocation").is_root is True
         assert "myapp.tasks.greet" not in sentry.root_names()
-        assert "lambda-invocation" in sentry.root_names()
 
     def test_task_is_root_when_no_trace_active(self, sentry):
         # Batch case: no Lambda integration, nothing active, so the task opens
@@ -391,7 +395,7 @@ class TestExecuteImmediatelySentry:
         assert TaskRecord.objects.get(pk=message_id).status == (
             TaskRecord.TaskStatus.SUCCEEDED
         )
-        assert sentry.trace_named(task_name).name == task_name
+        assert sentry.task_trace(task_name).name == task_name
         assert sentry.errors[0]["transaction"] == task_name
         assert sentry.errors[0]["tags"]["lambda_task.message_id"] == message_id
 
