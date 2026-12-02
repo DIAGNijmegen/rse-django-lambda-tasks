@@ -75,11 +75,6 @@ def _make_message(*, task_name: str, kwargs: dict) -> SQSLambdaTaskMessage:
     return SQSLambdaTaskMessage(task_name=task_name, kwargs=kwargs)
 
 
-def _active_root(name: str):
-    """Start an outer root span/segment, as AwsLambdaIntegration would."""
-    return sentry_sdk.start_span(name=name)
-
-
 class _CapturedTrace:
     """A captured span.
 
@@ -346,7 +341,7 @@ class TestTaskTraceNesting:
         # the task must NOT open a second root transaction — it nests as a
         # child span. This is what keeps task tracing from doubling trace
         # volume and defeating traces_sample_rate.
-        with _active_root("lambda-invocation"):
+        with sentry_sdk.start_span(name="lambda-invocation"):
             with task_scope(task_name="myapp.tasks.greet", message_id="m", n_retries=0):
                 pass
 
@@ -367,7 +362,7 @@ class TestTaskTraceNesting:
         assert "myapp.tasks.greet" in sentry.root_names()
 
     def test_task_child_span_carries_metadata(self, sentry):
-        with _active_root("lambda-invocation"):
+        with sentry_sdk.start_span(name="lambda-invocation"):
             with task_scope(
                 task_name="myapp.tasks.greet", message_id="mid-9", n_retries=1
             ):
