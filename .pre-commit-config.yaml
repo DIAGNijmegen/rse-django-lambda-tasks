@@ -23,7 +23,7 @@ repos:
             language: python
             args: [--py311-plus]
     - repo: https://github.com/ambv/black
-      rev: 26.10.1
+      rev: 26.12.0
       hooks:
           - id: black
             language: python
